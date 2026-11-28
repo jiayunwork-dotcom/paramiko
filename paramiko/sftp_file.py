@@ -44,6 +44,11 @@ from paramiko.sftp import (
     int64,
 )
 from paramiko.sftp_attr import SFTPAttributes
+from paramiko.sftp_manifest import (
+    DigestManifest,
+    SFTPIntegrityError,
+    require_binary_read_only_mode,
+)
 
 
 class SFTPFile(BufferedFile):
@@ -52,13 +57,18 @@ class SFTPFile(BufferedFile):
 
     Instances of this class may be used as context managers in the same way
     that built-in Python file objects are.
+
+    .. versionchanged:: 5.2
+        Added the ``manifest`` argument.  When given, every byte handed back
+        to the caller has been checked against a SHA-256 block digest first;
+        see `.DigestManifest`.
     """
 
     # Some sftp servers will choke if you send read/write requests larger than
     # this size.
     MAX_REQUEST_SIZE = 32768
 
-    def __init__(self, sftp, handle, mode="r", bufsize=-1):
+    def __init__(self, sftp, handle, mode="r", bufsize=-1, manifest=None):
         BufferedFile.__init__(self)
         self.sftp = sftp
         self.handle = handle
@@ -71,6 +81,28 @@ class SFTPFile(BufferedFile):
         self._prefetch_lock = threading.Lock()
         self._saved_exception = None
         self._reqs = deque()
+        # Integrity-check state; only used when a manifest was supplied.
+        self._manifest = None
+        if manifest is not None:
+            require_binary_read_only_mode(mode)
+            self._manifest = DigestManifest.from_object(manifest)
+            # block index -> verified bytes
+            self._verified_blocks = {}
+            # block index -> {offset within block: bytes}, for blocks fetched
+            # in several requests (large blocks, or short server reads)
+            self._block_parts = {}
+            # block index -> number of outstanding requests
+            self._pending_blocks = {}
+            # request number -> (block index, offset within block, length)
+            self._manifest_requests = {}
+            # requests sent but whose number has not been registered yet
+            self._manifest_unregistered = 0
+            # responses that arrived before their request number was known
+            self._manifest_orphans = {}
+            # block index -> exception describing why it can't be verified
+            self._block_failures = {}
+            # sticky failure: once set, every read on this handle raises
+            self._integrity_error = None
 
     def __del__(self):
         self._close(async_=True)
@@ -178,6 +210,8 @@ class SFTPFile(BufferedFile):
 
     def _read(self, size):
         size = min(size, self.MAX_REQUEST_SIZE)
+        if self._manifest is not None:
+            return self._manifest_read(size)
         if self._prefetching:
             data = self._read_prefetch(size)
             if data is not None:
@@ -260,6 +294,11 @@ class SFTPFile(BufferedFile):
         Set the file's current position.
 
         See `file.seek` for details.
+
+        .. versionchanged:: 5.2
+            When the file was opened with a manifest, ``SEEK_END`` is relative
+            to the manifest's declared size and positions past the end are
+            clamped to it, so no read can be satisfied outside the manifest.
         """
         self.flush()
         if whence == self.SEEK_SET:
@@ -268,8 +307,55 @@ class SFTPFile(BufferedFile):
             self._pos += offset
             self._realpos = self._pos
         else:
-            self._realpos = self._pos = self._get_size() + offset
+            if self._manifest is not None:
+                size = self._manifest.size
+            else:
+                size = self._get_size()
+            self._realpos = self._pos = size + offset
+        if self._manifest is not None and self._pos < 0:
+            # Negative offsets are meaningless against a manifest; the bytes
+            # before offset zero do not exist, so treat them as EOF.
+            self._realpos = self._pos = 0
+        if self._manifest is not None:
+            # A seek may point at data this handle has not fetched yet, or may
+            # point at data fetched before the remote file could have changed.
+            # Drop verification conclusions (and partial block buffers) so any
+            # bytes fetched after the seek are checked afresh instead of
+            # reusing stale ones.  In-flight requests are left alone: their
+            # responses are freshly fetched and will be verified on arrival.
+            with self._prefetch_lock:
+                self._verified_blocks.clear()
+                self._block_parts.clear()
         self._rbuffer = bytes()
+
+    def read(self, size=None):
+        """
+        Read at most ``size`` bytes from the file.
+
+        See `.BufferedFile.read` for details.
+
+        .. versionchanged:: 5.2
+            When the file was opened with a manifest, a sticky integrity
+            failure raises here even if the requested bytes are already in the
+            line buffer.
+        """
+        if self._manifest is not None:
+            self._manifest_check_sticky()
+        return super().read(size)
+
+    def readline(self, size=None):
+        """
+        Read one entire line from the file.
+
+        See `.BufferedFile.readline` for details.
+
+        .. versionchanged:: 5.2
+            When the file was opened with a manifest, a sticky integrity
+            failure raises here even if the line is already in the buffer.
+        """
+        if self._manifest is not None:
+            self._manifest_check_sticky()
+        return super().readline(size)
 
     def stat(self):
         """
@@ -467,7 +553,15 @@ class SFTPFile(BufferedFile):
             compatibility.
         .. versionchanged:: 3.3
             Added ``max_concurrent_requests``.
+        .. versionchanged:: 5.2
+            When the file was opened with a manifest, the prefetch region is
+            taken from the manifest rather than from ``file_size`` (which is
+            ignored), and every block is verified as it arrives.  Responses
+            may complete out of order.
         """
+        if self._manifest is not None:
+            self._manifest_prefetch(file_size, max_concurrent_requests)
+            return
         if file_size is None:
             file_size = self.stat().st_size
 
@@ -500,10 +594,21 @@ class SFTPFile(BufferedFile):
         .. versionadded:: 1.5.4
         .. versionchanged:: 3.3
             Added ``max_concurrent_prefetch_requests``.
+        .. versionchanged:: 5.2
+            When the file was opened with a manifest, ranges past the
+            manifest's size are trimmed to it, each block is verified before
+            any of its bytes are yielded, and the requested blocks are
+            prefetched in parallel (responses may arrive out of order).
         """
         self.sftp._log(
             DEBUG, "readv({}, {!r})".format(hexlify(self.handle), chunks)
         )
+
+        if self._manifest is not None:
+            yield from self._manifest_readv(
+                chunks, max_concurrent_prefetch_requests
+            )
+            return
 
         read_chunks = []
         for offset, size in chunks:
@@ -565,6 +670,9 @@ class SFTPFile(BufferedFile):
                 self._prefetch_extents[num] = (offset, length)
 
     def _async_response(self, t, msg, num):
+        if self._manifest is not None:
+            self._manifest_handle_response(t, msg, num)
+            return
         if t == CMD_STATUS:
             # save exception and re-raise it on next file operation
             try:
@@ -592,3 +700,449 @@ class SFTPFile(BufferedFile):
             x = self._saved_exception
             self._saved_exception = None
             raise x
+
+    # ...manifest-backed reads...
+
+    def _manifest_fail(self, error):
+        # Integrity failures are sticky once a *read* has hit one: it and all
+        # later reads on this handle raise.  Merely discovering a bad block
+        # during prefetch records it per-block (see _manifest_block_failure)
+        # without poisoning reads of other, good blocks.
+        if self._integrity_error is None:
+            self._integrity_error = error
+            # Drop any bytes read-ahead into the line buffer: they must not be
+            # returned by a later read()/readline() that would otherwise skip
+            # touching the stream (and thus skip the sticky check).
+            self._rbuffer = bytes()
+        return error
+
+    def _manifest_block_failure(self, index, error):
+        """Record that block ``index`` can never be verified."""
+        if self._integrity_error is None and index not in self._block_failures:
+            self._block_failures[index] = error
+        return error
+
+    def _manifest_check_sticky(self):
+        if self._integrity_error is not None:
+            raise self._integrity_error
+
+    def _manifest_block_missing(self, index):
+        """
+        Return the ranges of block ``index`` not yet received.
+
+        Called with ``_prefetch_lock`` held.  Ranges are returned in offset
+        order and never overlap bytes already buffered.
+        """
+        total = self._manifest.block_length(index)
+        parts = sorted(self._block_parts.get(index, {}).items())
+        missing = []
+        pos = 0
+        for offset, data in parts:
+            if offset > pos:
+                missing.append((pos, offset - pos))
+            pos = max(pos, offset + len(data))
+            if pos >= total:
+                break
+        if pos < total:
+            missing.append((pos, total - pos))
+        return missing
+
+    def _manifest_issue(
+        self, index, offset, length, max_concurrent=None, drain=False
+    ):
+        """
+        Send one async read for part of block ``index``.
+
+        The caller must already have counted this request in
+        ``_pending_blocks``.  Blocks the calling thread only while the
+        concurrency limit is saturated, so prefetches stay parallel while
+        respecting the caller's limit.
+
+        ``drain`` must only be set by the thread that owns response reading
+        (the foreground reader); it lets that thread service responses while
+        waiting for a slot that an outstanding prefetch request is holding,
+        instead of spinning forever.  Prefetch threads never drain, keeping
+        response reading single-threaded.
+
+        The packet is sent without holding the state lock (holding it across a
+        socket write risks stalling the reader that would free the send
+        window).  A response may consequently be serviced by another thread
+        before its number is registered here; `_manifest_handle_response`
+        parks such early responses and they are replayed once the number is
+        known.
+        """
+        absolute = self._manifest.block_offset(index) + offset
+        while True:
+            with self._prefetch_lock:
+                if (
+                    max_concurrent is None
+                    or len(self._manifest_requests) < max_concurrent
+                ):
+                    break
+                outstanding = bool(
+                    self._manifest_requests or self._manifest_unregistered
+                )
+            if drain and outstanding:
+                self.sftp._read_response()
+                self._check_exception()
+            else:
+                time.sleep(io_sleep)
+        with self._prefetch_lock:
+            self._manifest_unregistered += 1
+        try:
+            num = self.sftp._async_request(
+                self, CMD_READ, self.handle, int64(absolute), int(length)
+            )
+        except Exception:
+            with self._prefetch_lock:
+                self._manifest_unregistered -= 1
+            raise
+        with self._prefetch_lock:
+            self._manifest_unregistered -= 1
+            self._manifest_requests[num] = (index, offset, length)
+            # Mirror into the prefetch-extents map so concurrency is
+            # observable exactly as in non-manifest prefetching.
+            self._prefetch_extents[num] = (absolute, length)
+            early = self._manifest_orphans.pop(num, None)
+        if early is not None:
+            self._manifest_handle_response(*early)
+        return num
+
+    def _manifest_release(self, index, count=1):
+        """Drop ``count`` outstanding-request reservations for ``index``."""
+        with self._prefetch_lock:
+            pending = self._pending_blocks.get(index, 0) - count
+            if pending > 0:
+                self._pending_blocks[index] = pending
+            else:
+                self._pending_blocks.pop(index, None)
+
+    def _manifest_request_block(self, index, max_concurrent=None, drain=False):
+        """
+        Request whatever part of block ``index`` has not arrived yet.
+
+        Atomically claims the block so two threads cannot both schedule it.
+        Blocks larger than the maximum request size are fetched in several
+        pieces, which always happens in parallel.
+
+        ``drain`` is passed through to `_manifest_issue`; it must only be set
+        by the thread that owns response reading.
+        """
+        with self._prefetch_lock:
+            if (
+                index in self._verified_blocks
+                or index in self._block_failures
+                or self._pending_blocks.get(index, 0)
+            ):
+                return []
+            missing = self._manifest_block_missing(index)
+            chunks = []
+            for offset, length in missing:
+                while length > 0:
+                    chunk = min(length, self.MAX_REQUEST_SIZE)
+                    chunks.append((offset, chunk))
+                    offset += chunk
+                    length -= chunk
+            if not chunks:
+                return []
+            # Reserve the block before releasing the lock so concurrent
+            # callers (foreground read and prefetch thread) don't duplicate
+            # the same requests.
+            self._pending_blocks[index] = len(chunks)
+        issued = 0
+        try:
+            for offset, length in chunks:
+                self._manifest_issue(
+                    index, offset, length, max_concurrent, drain=drain
+                )
+                issued += 1
+        except Exception:
+            # Release the reservation for chunks we never managed to send.
+            remaining = len(chunks) - issued
+            if remaining:
+                self._manifest_release(index, remaining)
+            raise
+        return chunks
+
+    def _manifest_verify_block(self, index):
+        """Verify a received block, moving it into the verified cache."""
+        with self._prefetch_lock:
+            if index in self._verified_blocks:
+                return
+            parts = self._block_parts.get(index)
+            if parts is None:
+                return
+            total = self._manifest.block_length(index)
+            data = bytearray()
+            for offset, chunk in sorted(parts.items()):
+                if offset != len(data):
+                    # A hole means the block is not complete yet.
+                    return
+                data.extend(chunk)
+            if len(data) != total:
+                return
+            data = bytes(data)
+            if not self._manifest.verify_block(index, data):
+                self._manifest_block_failure(
+                    index,
+                    SFTPIntegrityError(
+                        "SHA-256 mismatch in block {} of {} (bytes {}..{}) "
+                        "for {}".format(
+                            index,
+                            self._manifest.block_count,
+                            self._manifest.block_offset(index),
+                            self._manifest.block_offset(index) + total,
+                            u(hexlify(self.handle)),
+                        )
+                    ),
+                )
+            else:
+                self._verified_blocks[index] = data
+            del self._block_parts[index]
+
+    def _manifest_handle_response(self, t, msg, num):
+        """Process an async response for a manifest-driven request."""
+        error = None
+        data = None
+        with self._prefetch_lock:
+            key = self._manifest_requests.pop(num, None)
+            if key is None:
+                # The request was just sent by _manifest_issue() but its
+                # number has not been registered here yet (another thread is
+                # servicing the socket).  Park the response; _manifest_issue
+                # replays it once it knows the number.
+                self._manifest_orphans[num] = (t, msg, num)
+                return
+            index, offset, length = key
+            pending = self._pending_blocks.get(index, 0) - 1
+            if pending > 0:
+                self._pending_blocks[index] = pending
+            else:
+                self._pending_blocks.pop(index, None)
+            self._prefetch_extents.pop(num, None)
+            if not self._manifest_requests and not self._prefetch_extents:
+                self._prefetch_done = True
+            already_verified = index in self._verified_blocks
+        if already_verified:
+            return
+        if t == CMD_STATUS:
+            try:
+                self.sftp._convert_status(msg)
+            except EOFError:
+                error = SFTPIntegrityError(
+                    "unexpected end of file while reading block {} "
+                    "(bytes {}..{}) of {}".format(
+                        index,
+                        self._manifest.block_offset(index),
+                        self._manifest.block_offset(index)
+                        + self._manifest.block_length(index),
+                        u(hexlify(self.handle)),
+                    )
+                )
+            except Exception as e:
+                error = e
+            else:
+                # A success status is not a valid reply to CMD_READ.
+                error = SFTPError("Expected data")
+        elif t != CMD_DATA:
+            error = SFTPError("Expected data")
+        else:
+            data = msg.get_string()
+
+        with self._prefetch_lock:
+            if error is not None:
+                self._manifest_block_failure(index, error)
+                self._block_parts.pop(index, None)
+                return
+            if len(data) == 0:
+                self._manifest_block_failure(
+                    index,
+                    SFTPIntegrityError(
+                        "unexpected end of file while reading block {} "
+                        "of {}".format(index, u(hexlify(self.handle)))
+                    ),
+                )
+                return
+            total = self._manifest.block_length(index)
+            if offset + len(data) > total:
+                self._manifest_block_failure(
+                    index,
+                    SFTPIntegrityError(
+                        "server returned more data than expected for block "
+                        "{} of {}".format(index, u(hexlify(self.handle)))
+                    ),
+                )
+                return
+            self._block_parts.setdefault(index, {})[offset] = data
+        self._manifest_verify_block(index)
+
+    def _manifest_ensure_block(self, index):
+        """
+        Block until block ``index`` is verified, or raise.
+
+        This is the single gate through which manifest-backed reads pass; it
+        is shared by ordinary reads, `readv` and prefetching.
+        """
+        self._manifest_check_sticky()
+        while True:
+            with self._prefetch_lock:
+                if index in self._verified_blocks:
+                    return
+                failure = self._block_failures.get(index)
+                pending = self._pending_blocks.get(index, 0)
+                # A response may still be on its way for a request that was
+                # sent but not yet registered (see _manifest_issue), so count
+                # those too rather than declaring the block idle.
+                outstanding = bool(
+                    self._manifest_requests or self._manifest_unregistered
+                )
+            if failure is not None:
+                raise self._manifest_fail(failure)
+            if pending == 0:
+                # Nobody has outstanding requests for this block; claim it.
+                # _manifest_request_block() is a no-op if a prefetch thread
+                # has just claimed it, so this cannot duplicate requests.
+                # We are the response-reading thread, so draining is safe
+                # here even if the prefetch thread holds every slot.
+                self._manifest_request_block(index, drain=True)
+                with self._prefetch_lock:
+                    if index in self._verified_blocks:
+                        return
+                    failure = self._block_failures.get(index)
+                    pending = self._pending_blocks.get(index, 0)
+                    outstanding = bool(
+                        self._manifest_requests or self._manifest_unregistered
+                    )
+                if failure is not None:
+                    raise self._manifest_fail(failure)
+            if outstanding:
+                # Wait for a response (ours or the prefetch thread's);
+                # prefetch responses may complete blocks in any order.  This
+                # also frees concurrency slots the prefetch thread may be
+                # waiting on.
+                self.sftp._read_response()
+                self._check_exception()
+            elif pending:
+                # Our own requests are queued but another thread is servicing
+                # the socket; yield and re-check rather than blocking on a
+                # read that thread is already performing.
+                time.sleep(io_sleep)
+            else:
+                # A prefetch thread claimed this block but hasn't sent its
+                # requests yet.  Yield and re-check rather than block on a
+                # socket that has nothing to deliver.
+                time.sleep(io_sleep)
+
+    def _manifest_read(self, size):
+        size = min(size, self.MAX_REQUEST_SIZE)
+        # Sharing one handle between threads that seek independently is not a
+        # supported usage, but another thread may still evict a block between
+        # verification and extraction; retry a bounded number of times rather
+        # than crashing, instead of recursing without limit.
+        for _ in range(3):
+            data = self._manifest_read_once(size)
+            if data is not None:
+                return data
+        return self._manifest_read_once(size, strict=True)
+
+    def _manifest_read_once(self, size, strict=False):
+        self._manifest_check_sticky()
+        if size <= 0:
+            return bytes()
+        manifest = self._manifest
+        start = self._realpos
+        if start >= manifest.size:
+            return bytes()
+        end = min(start + size, manifest.size)
+        if end <= start:
+            return bytes()
+        block_size = manifest.block_size
+        first = start // block_size
+        last = (end - 1) // block_size
+        for index in range(first, last + 1):
+            self._manifest_ensure_block(index)
+        with self._prefetch_lock:
+            blocks = [
+                self._verified_blocks.get(i) for i in range(first, last + 1)
+            ]
+            # Verified blocks before the current read will not be needed by a
+            # sequential reader again; drop them so long downloads don't
+            # retain the whole file in memory.  Seeks drop the cache too, so
+            # nothing is ever served from a pre-seek verification conclusion.
+            for index in range(first, last):
+                self._verified_blocks.pop(index, None)
+        if any(block is None for block in blocks):
+            if strict:
+                raise SFTPIntegrityError(
+                    "verified block was discarded before it could be read "
+                    "(concurrent seeks on one file handle are unsupported)"
+                )
+            return None
+        out = bytearray()
+        for index, block in zip(range(first, last + 1), blocks):
+            base = index * block_size
+            lo = max(start, base) - base
+            hi = min(end, base + len(block)) - base
+            out.extend(block[lo:hi])
+        return bytes(out)
+
+    def _manifest_prefetch_blocks_from(self, offset):
+        manifest = self._manifest
+        if offset >= manifest.size:
+            return []
+        first = offset // manifest.block_size
+        last = (manifest.size - 1) // manifest.block_size
+        return list(range(first, last + 1))
+
+    def _manifest_start_prefetch(self, indexes, max_concurrent_requests=None):
+        if not indexes:
+            return
+        t = threading.Thread(
+            target=self._manifest_prefetch_thread,
+            args=(indexes, max_concurrent_requests),
+        )
+        t.daemon = True
+        t.start()
+
+    def _manifest_prefetch_thread(self, indexes, max_concurrent_requests):
+        for index in indexes:
+            with self._prefetch_lock:
+                if (
+                    index in self._verified_blocks
+                    or index in self._block_failures
+                    or self._pending_blocks.get(index, 0)
+                ):
+                    continue
+            self._manifest_request_block(index, max_concurrent_requests)
+
+    def _manifest_prefetch(self, file_size=None, max_concurrent_requests=None):
+        # The manifest is authoritative: the file size passed by callers (or
+        # obtained from stat()) is deliberately ignored here.
+        indexes = self._manifest_prefetch_blocks_from(self._realpos)
+        self._manifest_start_prefetch(indexes, max_concurrent_requests)
+
+    def _manifest_readv(self, chunks, max_concurrent_prefetch_requests=None):
+        manifest = self._manifest
+        indexes = set()
+        for offset, size in chunks:
+            if size <= 0 or offset >= manifest.size:
+                continue
+            end = min(offset + size, manifest.size)
+            if end <= offset:
+                continue
+            block_size = manifest.block_size
+            indexes.update(
+                range(offset // block_size, (end - 1) // block_size + 1)
+            )
+        self._manifest_start_prefetch(
+            sorted(indexes), max_concurrent_prefetch_requests
+        )
+        for offset, size in chunks:
+            # Move internally rather than via seek(): readv's own position
+            # changes must not discard verification state or the blocks the
+            # prefetch thread is fetching for the other chunks.  Like the
+            # ordinary readv path, the file is left positioned after the last
+            # chunk read.
+            self._pos = self._realpos = offset
+            self._rbuffer = bytes()
+            yield self.read(size)

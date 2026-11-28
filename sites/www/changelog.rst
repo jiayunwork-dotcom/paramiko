@@ -2,6 +2,40 @@
 Changelog
 =========
 
+- :feature:`-` Added optional, manifest-backed integrity checking to SFTP
+  downloads. Callers who obtain a SHA-256 digest manifest over a trusted
+  channel (for example signed metadata alongside a forensic image) can now
+  pass it to `SFTPClient.open <paramiko.sftp_client.SFTPClient.open>`,
+  `SFTPClient.get <paramiko.sftp_client.SFTPClient.get>` or
+  `SFTPClient.getfo <paramiko.sftp_client.SFTPClient.getfo>` as the new
+  ``manifest`` argument; the new `paramiko.sftp_manifest` module provides the
+  `.DigestManifest` object (total size, block size, and per-block SHA-256
+  digests).
+
+  A manifest is validated and frozen up front: bad sizes, block sizes, digest
+  counts or digest text raise `.InvalidManifestError` before the remote file
+  is even opened, and manifest-backed handles only accept binary read-only
+  modes. True end of file is derived from the manifest (including for
+  ``SEEK_END``), and the manifest remains authoritative for the life of the
+  operation.
+
+  Every block a read touches is downloaded and verified in full before any of
+  its bytes are returned, so a short ``read``/``readline`` still checks the
+  whole block; the same guarantee covers each item yielded by ``readv`` and
+  anything served through prefetching, whose requests stay parallel and honor
+  the existing concurrency limits. ``seek`` discards prior verification
+  results, so bytes re-read from the server are checked again rather than
+  trusted from before the seek. A short read or digest mismatch raises
+  `.SFTPIntegrityError` and is sticky for the rest of that handle's reads;
+  random access never requires downloading the whole file first.
+
+  ``getfo`` writes verified bytes out incrementally, so a failure may leave
+  that verified prefix behind. ``get`` stages into a temporary file and only
+  atomically publishes it once everything (including the remote boundary)
+  checks out; on any transfer or verification failure the previous local file
+  is preserved and the temporary data is removed. Both confirm the size of the
+  file actually opened in this session, treating extra remote data or an early
+  end as failures. Calls without a manifest behave exactly as before.
 - :release:`5.1.0 <2026-10-17>`
 - :release:`5.0.1 <2026-10-17>`
 - :feature:`-` Added full server-side validation of OpenSSH user

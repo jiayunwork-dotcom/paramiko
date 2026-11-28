@@ -21,6 +21,7 @@ from binascii import hexlify
 import errno
 import os
 import stat
+import tempfile
 import threading
 import time
 import weakref
@@ -64,6 +65,11 @@ from paramiko.sftp import (
 )
 
 from paramiko.sftp_attr import SFTPAttributes
+from paramiko.sftp_manifest import (
+    DigestManifest,
+    SFTPIntegrityError,
+    require_binary_read_only_mode,
+)
 from paramiko.ssh_exception import SSHException
 from paramiko.sftp_file import SFTPFile
 from paramiko.util import ClosingContextManager, b, u
@@ -323,7 +329,7 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
                 self._request(CMD_CLOSE, handle)
                 return
 
-    def open(self, filename, mode="r", bufsize=-1):
+    def open(self, filename, mode="r", bufsize=-1, manifest=None):
         """
         Open a file on the remote server.  The arguments are the same as for
         Python's built-in `python:file` (aka `python:open`).  A file-like
@@ -351,12 +357,30 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
         :param str filename: name of the file to open
         :param str mode: mode (Python-style) to open in
         :param int bufsize: desired buffering (default: ``-1``)
+        :param manifest:
+            optional `.DigestManifest` (or plain mapping/sequence accepted by
+            `.DigestManifest.from_object`) describing the expected contents of
+            the file.  When given, the file must be opened in binary read-only
+            mode (``'rb'``); every block read from the server is verified
+            against the manifest before any of its bytes are returned, reads
+            stop at the manifest's size, and a digest mismatch or unexpected
+            end of file is sticky for the processed handle.  The manifest is
+            captured and frozen when the file is opened.
+        :type manifest: `.DigestManifest` or `None`
         :return: an `.SFTPFile` object representing the open file
 
         :raises: ``IOError`` -- if the file could not be opened.
+
+        .. versionchanged:: 5.2
+            Added the ``manifest`` argument.
         """
         filename = self._adjust_cwd(filename)
         self._log(DEBUG, "open({!r}, {!r})".format(filename, mode))
+        if manifest is not None:
+            # Validate before touching the remote system: a bad manifest or
+            # an incompatible mode must not open (and leak) a remote handle.
+            require_binary_read_only_mode(mode)
+            manifest = DigestManifest.from_object(manifest)
         imode = 0
         if ("r" in mode) or ("+" in mode):
             imode |= SFTP_FLAG_READ
@@ -379,7 +403,7 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
                 filename, mode, u(hexlify(handle))
             ),
         )
-        return SFTPFile(self, handle, mode, bufsize)
+        return SFTPFile(self, handle, mode, bufsize, manifest=manifest)
 
     # Python continues to vacillate about "open" vs "file"...
     file = open
@@ -672,10 +696,12 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
         # TODO: make class initialize with self._cwd set to self.normalize('.')
         return self._cwd and u(self._cwd)
 
-    def _transfer_with_callback(self, reader, writer, file_size, callback):
+    def _transfer_with_callback(
+        self, reader, writer, file_size, callback, chunk_size=32768
+    ):
         size = 0
         while True:
-            data = reader.read(32768)
+            data = reader.read(chunk_size)
             writer.write(data)
             size += len(data)
             if len(data) == 0:
@@ -765,6 +791,7 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
         callback=None,
         prefetch=True,
         max_concurrent_prefetch_requests=None,
+        manifest=None,
     ):
         """
         Copy a remote file (``remotepath``) from the SFTP server and write to
@@ -784,6 +811,13 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
             The maximum number of concurrent read requests to prefetch. See
             `.SFTPClient.get` (its ``max_concurrent_prefetch_requests`` param)
             for details.
+        :param manifest:
+            optional `.DigestManifest` describing the expected contents of the
+            remote file (see `.SFTPClient.open`).  When given, the remote
+            file's actual size (from this session's open handle) must equal the
+            manifest's size, and bytes are only written to ``fl`` after their
+            block has been verified -- so a failure may leave a verified
+            prefix of the file in ``fl``.
         :return: the `number <int>` of bytes written to the opened file object
 
         .. versionadded:: 1.10
@@ -791,13 +825,62 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
             Added the ``prefetch`` keyword argument.
         .. versionchanged:: 3.3
             Added ``max_concurrent_prefetch_requests``.
+        .. versionchanged:: 5.2
+            Added the ``manifest`` argument.
         """
+        if manifest is not None:
+            return self._getfo_manifest(
+                remotepath,
+                fl,
+                callback,
+                prefetch,
+                max_concurrent_prefetch_requests,
+                manifest,
+            )
         file_size = self.stat(remotepath).st_size
         with self.open(remotepath, "rb") as fr:
             if prefetch:
                 fr.prefetch(file_size, max_concurrent_prefetch_requests)
             return self._transfer_with_callback(
                 reader=fr, writer=fl, file_size=file_size, callback=callback
+            )
+
+    def _getfo_manifest(
+        self,
+        remotepath,
+        fl,
+        callback,
+        prefetch,
+        max_concurrent_prefetch_requests,
+        manifest,
+    ):
+        manifest = DigestManifest.from_object(manifest)
+        with self.open(remotepath, "rb", manifest=manifest) as fr:
+            # The manifest is authoritative, but the file this session
+            # actually opened must agree with it about its boundaries: extra
+            # data past the manifest or an early end are both failures.
+            self._check_manifest_boundary(fr, manifest, remotepath)
+            if prefetch:
+                fr.prefetch(manifest.size, max_concurrent_prefetch_requests)
+            # Chunk the copy at the manifest's block size: the reader verifies
+            # a whole block before returning any of it, so this is the natural
+            # unit that lets ``fl`` keep everything verified so far even when
+            # a later block fails.
+            chunk_size = max(1, manifest.block_size)
+            return self._transfer_with_callback(
+                reader=fr,
+                writer=fl,
+                file_size=manifest.size,
+                callback=callback,
+                chunk_size=chunk_size,
+            )
+
+    def _check_manifest_boundary(self, fr, manifest, remotepath):
+        actual = fr.stat().st_size
+        if actual != manifest.size:
+            raise SFTPIntegrityError(
+                "remote file {!r} is {} bytes but its manifest says "
+                "{}".format(remotepath, actual, manifest.size)
             )
 
     def get(
@@ -807,6 +890,7 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
         callback=None,
         prefetch=True,
         max_concurrent_prefetch_requests=None,
+        manifest=None,
     ):
         """
         Copy a remote file (``remotepath``) from the SFTP server to the local
@@ -827,6 +911,14 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
             imposes a limit of 64 concurrent requests, while Paramiko imposes
             no limit by default; consider setting a limit if a file can be
             successfully received with sftp but hangs with Paramiko.
+        :param manifest:
+            optional `.DigestManifest` describing the expected contents of the
+            remote file (see `.SFTPClient.open`).  When given, the download is
+            verified in full before ``localpath`` is touched: data is written
+            to a temporary file next to it and atomically moved into place
+            only after every block has matched and the remote size has been
+            confirmed.  On any failure the previous ``localpath`` (if any) is
+            left untouched and the temporary file is removed.
 
         .. versionadded:: 1.4
         .. versionchanged:: 1.7.4
@@ -835,7 +927,18 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
             Added the ``prefetch`` keyword argument.
         .. versionchanged:: 3.3
             Added ``max_concurrent_prefetch_requests``.
+        .. versionchanged:: 5.2
+            Added the ``manifest`` argument.
         """
+        if manifest is not None:
+            return self._get_manifest(
+                remotepath,
+                localpath,
+                callback,
+                prefetch,
+                max_concurrent_prefetch_requests,
+                manifest,
+            )
         with open(localpath, "wb") as fl:
             size = self.getfo(
                 remotepath,
@@ -849,6 +952,50 @@ class SFTPClient(BaseSFTP, ClosingContextManager):
             raise IOError(
                 "size mismatch in get!  {} != {}".format(s.st_size, size)
             )
+
+    def _get_manifest(
+        self,
+        remotepath,
+        localpath,
+        callback,
+        prefetch,
+        max_concurrent_prefetch_requests,
+        manifest,
+    ):
+        manifest = DigestManifest.from_object(manifest)
+        # Stage into a sibling temp file so a failure cannot destroy whatever
+        # already lives at localpath.  Place it in the same directory so the
+        # final os.replace() is atomic.
+        directory = os.path.dirname(os.path.abspath(localpath))
+        prefix = "." + os.path.basename(localpath) + "."
+        fd, tmppath = tempfile.mkstemp(
+            prefix=prefix, suffix=".part", dir=directory
+        )
+        try:
+            with os.fdopen(fd, "wb") as fl:
+                size = self._getfo_manifest(
+                    remotepath,
+                    fl,
+                    callback,
+                    prefetch,
+                    max_concurrent_prefetch_requests,
+                    manifest,
+                )
+                fl.flush()
+                os.fsync(fl.fileno())
+            if size != manifest.size:
+                raise SFTPIntegrityError(
+                    "downloaded size {} does not match manifest size "
+                    "{}".format(size, manifest.size)
+                )
+            os.replace(tmppath, localpath)
+            tmppath = None
+        finally:
+            if tmppath is not None:
+                try:
+                    os.unlink(tmppath)
+                except OSError:
+                    pass
 
     # ...internals...
 
